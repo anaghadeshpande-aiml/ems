@@ -37,6 +37,24 @@ const origins = (process.env.CLIENT_URL || '*').split(',').map(s => s.trim());
 app.use(cors({ origin: origins.includes('*') ? true : origins }));
 app.use(express.json());
 
+/* Lazy, cached DB connection (works locally and on serverless hosts like Vercel) */
+let connecting;
+async function seedAdmin() {
+  if (await User.exists({})) return;
+  const { ADMIN_EMAIL, ADMIN_PASSWORD } = process.env;
+  if (ADMIN_EMAIL && ADMIN_PASSWORD) {
+    await User.create({ email: ADMIN_EMAIL, password: await bcrypt.hash(ADMIN_PASSWORD, 10) });
+    console.log('Admin user created:', ADMIN_EMAIL);
+  }
+}
+function connect() {
+  if (!process.env.MONGO_URI || !process.env.JWT_SECRET) throw new Error('Set MONGO_URI and JWT_SECRET');
+  return (connecting ||= mongoose.connect(process.env.MONGO_URI).then(seedAdmin));
+}
+app.use(async (req, res, next) => {
+  try { await connect(); next(); } catch (e) { connecting = null; next(e); }
+});
+
 const wrap = fn => (req, res, next) => fn(req, res, next).catch(next);
 
 const auth = (req, res, next) => {
@@ -144,16 +162,10 @@ app.use((err, req, res, next) => {
   res.status(500).json({ message: 'Server error.' });
 });
 
-/* Start */
-(async () => {
-  if (!process.env.MONGO_URI || !process.env.JWT_SECRET) throw new Error('Set MONGO_URI and JWT_SECRET in .env');
-  await mongoose.connect(process.env.MONGO_URI);
-  if (!(await User.exists({}))) {
-    const { ADMIN_EMAIL, ADMIN_PASSWORD } = process.env;
-    if (ADMIN_EMAIL && ADMIN_PASSWORD) {
-      await User.create({ email: ADMIN_EMAIL, password: await bcrypt.hash(ADMIN_PASSWORD, 10) });
-      console.log('Admin user created:', ADMIN_EMAIL);
-    }
-  }
-  app.listen(process.env.PORT || 5000, () => console.log('API running'));
-})().catch(e => { console.error(e); process.exit(1); });
+/* Start (local) / export (Vercel) */
+module.exports = app;
+if (require.main === module) {
+  connect()
+    .then(() => app.listen(process.env.PORT || 5000, () => console.log('API running')))
+    .catch(e => { console.error(e); process.exit(1); });
+}
